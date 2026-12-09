@@ -5,7 +5,7 @@ let currentPage = 1;
 let currentCaseId = null;
 let dupPage = 1;
 const PAGE_SIZE = 30;
-const VIEWS = ["dashboard", "cases", "records", "exercises", "duplicates", "alerts", "import", "report", "users", "settings", "audit", "issues", "api", "feedback"];
+const VIEWS = ["dashboard", "cases", "records", "exercises", "progress", "duplicates", "alerts", "import", "report", "users", "settings", "audit", "issues", "api", "feedback"];
 let exPage = 1;
 
 async function api(path, options = {}) {
@@ -179,6 +179,7 @@ function showView(name) {
   if (name === "records") loadRecords();
   if (name === "alerts") loadAlerts();
   if (name === "cases") loadCases();
+  if (name === "progress") loadProgressList();
   if (name === "users") loadUsers();
   if (name === "settings") {
     loadThresholds();
@@ -239,7 +240,7 @@ async function loadStats() {
     document.getElementById("sMulti").textContent = s.multi_abnormal_rate + "%";
     document.getElementById("summaryText").textContent = s.summary_text;
 
-    // --- 肌少症分期：橫向長條圖 ---
+    // --- 肌少症分期：圓餅圖 ---
     const pieEl = document.getElementById("pieChart");
     const pie = echarts.getInstanceByDom(pieEl) || echarts.init(pieEl);
     const order = ["嚴重肌少症", "肌少症", "肌少症前期", "正常"];
@@ -250,47 +251,40 @@ async function loadStats() {
       "嚴重肌少症": "#e06b8a",
     };
     const rawPie = s.sarcopenia_pie || [];
-    const cats = order.filter((n) => rawPie.some((d) => d.name === n) || true);
-    const values = cats.map((n) => {
+    const pieData = order.map((n) => {
       const hit = rawPie.find((d) => d.name === n);
-      return hit ? hit.value : 0;
-    });
-    const colors = cats.map((n) => colorMap[n] || "#94a3b8");
+      return {
+        name: n,
+        value: hit ? hit.value : 0,
+        itemStyle: { color: colorMap[n] }
+      };
+    }).filter((d) => d.value > 0);
+
     pie.setOption({
       tooltip: {
-        trigger: "axis",
-        axisPointer: { type: "shadow" },
-        formatter: (p) => `${p[0].name}：${p[0].value} 人`,
+        trigger: "item",
+        formatter: "{b}：{c} 人（{d}%）"
       },
-      grid: { left: 88, right: 48, top: 16, bottom: 24 },
-      xAxis: {
-        type: "value",
-        minInterval: 1,
-        splitLine: { lineStyle: { color: "#f1f5f9" } },
-        axisLabel: { color: "#94a3b8" },
-      },
-      yAxis: {
-        type: "category",
-        data: cats,
-        inverse: false,
-        axisTick: { show: false },
-        axisLine: { show: false },
-        axisLabel: { color: "#64748b", fontSize: 12 },
+      legend: {
+        bottom: 0,
+        icon: "rect",
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: "#64748b", fontSize: 12 },
       },
       series: [{
-        type: "bar",
-        data: values.map((v, i) => ({
-          value: v,
-          itemStyle: { color: colors[i], borderRadius: [0, 8, 8, 0] },
-        })),
-        barWidth: 18,
+        type: "pie",
+        radius: ["0%", "68%"],
+        center: ["50%", "46%"],
+        data: pieData,
         label: {
           show: true,
-          position: "right",
-          formatter: "{c} 人",
-          color: "#64748b",
+          formatter: "{b}\n{c} 人",
+          color: "#334155",
           fontSize: 12,
         },
+        labelLine: { length: 12, length2: 8 },
+        emphasis: { scale: true, scaleSize: 6 },
       }],
     }, true);
 
@@ -389,6 +383,172 @@ async function loadReminders() {
   }
 }
 
+
+async function loadProgressList() {
+  const box = document.getElementById("progressList");
+  const detail = document.getElementById("progressDetail");
+  if (!box) return;
+  if (detail) { detail.style.display = "none"; detail.innerHTML = ""; }
+  const q = document.getElementById("progressQ")?.value?.trim() || "";
+  // 後測區預設只顯示可比較（資料足夠）的個案
+  const onlyCompEl = document.getElementById("progressOnlyComp");
+  const only = onlyCompEl ? !!onlyCompEl.checked : true;
+  let url = "/api/progress?page_size=100&only_comparable=true";
+  if (q) url += `&q=${encodeURIComponent(q)}`;
+  // 若使用者明確取消「僅可比較」，才顯示全部（仍會在前端過濾掉完全無法比較者）
+  if (onlyCompEl && !onlyCompEl.checked) {
+    url = "/api/progress?page_size=100&only_comparable=false";
+    if (q) url += `&q=${encodeURIComponent(q)}`;
+  }
+  box.innerHTML = '<div class="text-muted">載入中...</div>';
+  try {
+    const data = await api(url);
+    // 資料不足（不可比較）一律不顯示
+    const items = (data.items || []).filter((it) => {
+      const p = it.progress || {};
+      return p.available === true;
+    });
+    if (!items.length) {
+      box.innerHTML = '<div class="alert alert-info">目前沒有可比較的前後測個案。請先完成至少 2 次檢測（前測＋後測）。</div>';
+      return;
+    }
+    box.innerHTML = `
+      <div class="table-responsive">
+        <table class="table table-hover align-middle">
+          <thead class="table-light">
+            <tr>
+              <th>姓名</th><th>身分證</th><th>檢測筆數</th>
+              <th>前測日</th><th>後測日</th><th>分期變化</th>
+              <th>進步/退步</th><th>期間運動</th><th></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map((it) => {
+              const p = it.progress || {};
+              const pre = p.pre || {};
+              const post = p.post || {};
+              const st = p.stage || {};
+              const ex = p.exercise || {};
+              let stBadge = "-";
+              if (st.status === "進步") stBadge = '<span class="badge bg-success">進步</span>';
+              else if (st.status === "退步") stBadge = '<span class="badge bg-danger">退步</span>';
+              else if (st.status === "持平") stBadge = '<span class="badge bg-warning text-dark">持平</span>';
+              const imp = (p.metrics || []).filter(m => m.improved === true).length;
+              const dec = (p.metrics || []).filter(m => m.improved === false).length;
+              const masked = (it.id_card || "").length >= 6 ? it.id_card.slice(0,6)+"****" : (it.id_card || "");
+              return `<tr>
+                <td class="fw-semibold">${it.user_name || "-"}</td>
+                <td class="small text-muted">${masked}</td>
+                <td>${it.record_count || 0}</td>
+                <td class="small">${pre.measure_date || "-"}</td>
+                <td class="small">${post.measure_date || "-"}</td>
+                <td>${stBadge}<div class="small text-muted">${st.before || ""} → ${st.after || ""}</div></td>
+                <td class="small"><span class="text-success">↑${imp}</span> / <span class="text-danger">↓${dec}</span></td>
+                <td class="small">${ex.sessions || 0} 次 · ${ex.total_duration_min || 0} 分</td>
+                <td>
+                  <button class="btn btn-sm btn-outline-primary" onclick="showProgressDetail('${it.id_card}')">詳情</button>
+                  <button class="btn btn-sm btn-outline-secondary" onclick="showView('records'); setTimeout(()=>openCase('${it.id_card}'),200)">個案</button>
+                </td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+      <div class="small text-muted">共 ${items.length} 人（僅顯示資料足夠、可前後測比較者）</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="alert alert-danger">${e.message}</div>`;
+  }
+}
+
+async function showProgressDetail(idCard) {
+  const detail = document.getElementById("progressDetail");
+  if (!detail) return;
+  detail.style.display = "block";
+  detail.innerHTML = '<div class="text-muted">載入詳情...</div>';
+  try {
+    const data = await api(`/api/cases/${encodeURIComponent(idCard)}`);
+    const prog = data.progress;
+    const p = data.profile || {};
+    if (!prog || !prog.available) {
+      detail.innerHTML = `<div class="alert alert-warning">${prog?.reason || "無法比較"}</div>`;
+      return;
+    }
+    const gender = (p.gender || (prog.pre && prog.pre.gender) || "").toUpperCase();
+    const isMale = gender === "M" || gender === "男";
+    const isFemale = gender === "F" || gender === "女";
+    // 寶貝機系統內建標準值
+    const standardMap = {
+      "握力 kg": isMale ? "≥ 28" : (isFemale ? "≥ 18" : "男≥28 / 女≥18"),
+      "五次坐站 秒": "< 12",
+      "走路時間 秒": "< 20",
+      "SMI": isMale ? "≥ 7.0" : (isFemale ? "≥ 5.7" : "男≥7.0 / 女≥5.7"),
+      "體脂率 %": isMale ? "10～20%" : (isFemale ? "23～36.9%" : "男10-20 / 女23-36.9"),
+      "BMI": "18.5～23.9",
+    };
+    const rows = (prog.metrics || []).map((m) => {
+      let badge = '<span class="badge bg-secondary">—</span>';
+      if (m.status === "進步") badge = '<span class="badge bg-success">進步</span>';
+      else if (m.status === "退步") badge = '<span class="badge bg-danger">退步</span>';
+      else if (m.status === "持平") badge = '<span class="badge bg-warning text-dark">持平</span>';
+      const d = m.delta == null ? "-" : (m.delta > 0 ? "+" + m.delta : String(m.delta));
+      const std = standardMap[m.label] || "-";
+      return `<tr>
+        <td>${m.label}</td>
+        <td class="small text-muted">${std}</td>
+        <td>${m.before != null ? m.before : "-"}</td>
+        <td class="fw-semibold">${m.after != null ? m.after : "-"}</td>
+        <td>${d}</td>
+        <td>${badge}</td>
+      </tr>`;
+    }).join("");
+    const st = prog.stage || {};
+    const ex = prog.exercise || {};
+    const exRows = (ex.items || []).slice(-12).reverse().map((it) =>
+      `<tr>
+        <td class="small">${it.date || "-"}</td>
+        <td class="small">${it.machine_name || it.type || "-"}</td>
+        <td class="small">${it.duration_sec != null ? (Math.round(it.duration_sec/60*10)/10)+" 分" : "-"}</td>
+        <td class="small">${it.calories != null ? it.calories : "-"}</td>
+      </tr>`
+    ).join("");
+    detail.innerHTML = `
+      <div class="card border-primary shadow-sm">
+        <div class="card-header bg-primary text-white py-2 d-flex justify-content-between">
+          <span><i class="bi bi-person-badge me-1"></i>${p.user_name || ""} · 前後測詳情</span>
+          <button class="btn btn-sm btn-light" onclick="document.getElementById('progressDetail').style.display='none'">關閉</button>
+        </div>
+        <div class="card-body">
+          <p class="small">${prog.summary_text || ""}</p>
+          <div class="table-responsive">
+            <table class="table table-sm">
+              <thead class="table-light"><tr><th>項目</th><th>標準值</th><th>前測</th><th>後測</th><th>變化</th><th>結果</th></tr></thead>
+              <tbody>
+                ${rows}
+                <tr>
+                  <td>肌少症分期</td>
+                  <td class="small text-muted">—</td>
+                  <td>${st.before || "-"}</td>
+                  <td class="fw-semibold">${st.after || "-"}</td>
+                  <td>—</td>
+                  <td>${st.status || "-"}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="rounded p-3 mb-2" style="background:#f0f9ff">
+            <div class="fw-semibold small">期間運動</div>
+            <div class="small">共 <b>${ex.sessions||0}</b> 次 · <b>${ex.total_duration_min||0}</b> 分鐘 · <b>${ex.total_calories||0}</b> kcal</div>
+          </div>
+          ${exRows ? `<table class="table table-sm mb-0"><thead class="table-light"><tr><th>日期</th><th>器材</th><th>時間</th><th>kcal</th></tr></thead><tbody>${exRows}</tbody></table>` : '<div class="small text-muted">此期間無運動上傳紀錄</div>'}
+        </div>
+      </div>`;
+    detail.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    detail.innerHTML = `<div class="alert alert-danger">${e.message}</div>`;
+  }
+}
+
+
 async function loadCases() {
   const q = document.getElementById("caseQ").value.trim();
   const stage = document.getElementById("caseStage").value;
@@ -418,7 +578,14 @@ async function loadCases() {
     }
     box.innerHTML = data.items.map((c) => `
       <div class="col-md-6 col-lg-4">
-        <div class="case-card p-3 ${c.need_care ? "need-care" : ""}" onclick="goCaseDetail('${c.id_card}')">
+        <div class="case-card p-3 ${c.need_care ? "need-care" : ""}" style="position:relative;">
+          <button class="btn btn-sm btn-outline-danger position-absolute" 
+                  style="top:8px; right:8px; z-index:2; padding:2px 8px;" 
+                  title="刪除此個案全部資料"
+                  onclick="event.stopPropagation(); deleteCase('${c.id_card}', '${(c.user_name||'').replace(/\'/g,"\\'")}')">
+            <i class="bi bi-trash"></i>
+          </button>
+          <div onclick="goCaseDetail('${c.id_card}')" style="cursor:pointer; padding-right:30px;">
           <div class="d-flex justify-content-between align-items-start">
             <div>
               <strong>${c.user_name}</strong>
@@ -434,6 +601,7 @@ async function loadCases() {
             共 ${c.total_records} 筆 · 異常 ${c.abnormal_times} 次
             ${c.open_alerts ? `<span class="badge bg-danger ms-1">未處理 ${c.open_alerts}</span>` : ""}
             ${c.need_care ? '<span class="badge bg-warning text-dark ms-1">需關懷</span>' : ""}
+          </div>
           </div>
         </div>
       </div>
@@ -465,6 +633,7 @@ async function loadRecords() {
   try {
     const data = await api(url);
     const tbody = document.getElementById("recordsBody");
+    if (!tbody) { console.warn("recordsBody not found"); return; }
     tbody.innerHTML = "";
     data.items.forEach((r) => {
       const tr = document.createElement("tr");
@@ -579,11 +748,43 @@ async function loadExercises() {
       tbody.appendChild(tr);
     });
     const info = document.getElementById("exPagerInfo");
-    if (info) info.textContent = `共 ${data.total || 0} 筆 · 第 ${data.page || 1} 頁`;
+   if (info) {
+  const totalPages = Math.max(1, Math.ceil((data.total || 0) / PAGE_SIZE));
+  info.innerHTML = `共 ${data.total || 0} 筆 · 第 ${data.page || 1} / ${totalPages} 頁
+    <button class="btn btn-sm btn-outline-secondary ms-2" onclick="exPage=Math.max(1,exPage-1);loadExercises()" ${exPage<=1?"disabled":""}>上一頁</button>
+    <button class="btn btn-sm btn-outline-secondary ms-1" onclick="exPage=Math.min(${totalPages},exPage+1);loadExercises()" ${exPage>=totalPages?"disabled":""}>下一頁</button>`;
+}
   } catch (e) {
     const msg = document.getElementById("exMsg");
     if (msg) msg.innerHTML = `<div class="alert alert-danger">${e.message}</div>`;
     else alert(e.message);
+  }
+}
+
+function deleteCurrentCase() {
+  if (!currentCaseId) return alert("尚未選擇個案");
+  const nameEl = document.getElementById("caseName");
+  let name = currentCaseId;
+  if (nameEl) {
+    name = nameEl.innerText.split("\n")[0].replace(/[A-Z0-9]{6}\*\*\*\*/g, "").trim() || currentCaseId;
+  }
+  deleteCase(currentCaseId, name);
+}
+
+async function deleteCase(idCard, userName) {
+  const name = userName || idCard;
+  const msg = `確定要刪除個案「${name}」（${idCard}）的全部資料嗎？\n\n此動作會永久刪除：\n• 所有檢測紀錄\n• 相關異常通報\n• 運動輔具紀錄\n• 客製建議\n\n刪除後無法復原！`;
+  if (!confirm(msg)) return;
+  try {
+    const res = await api(`/api/cases/${encodeURIComponent(idCard)}`, { method: "DELETE" });
+    alert(`已成功刪除個案 ${name}\n\n刪除檢測紀錄：${res.deleted_measurements || 0} 筆`);
+    // 重新整理相關畫面
+    if (typeof loadCases === "function") loadCases();
+    closeCase();
+    if (typeof loadRecords === "function") loadRecords();
+    if (typeof loadDashboard === "function") loadDashboard();
+  } catch (e) {
+    alert("刪除失敗：" + (e.message || String(e)));
   }
 }
 
@@ -621,21 +822,23 @@ async function openCase(idCard) {
     const data = await api(`/api/cases/${encodeURIComponent(idCard)}`);
     const p = data.profile;
     const latest = data.latest;
-    document.getElementById("casePanel").style.display = "block";
+    const panel = document.getElementById("casePanel");
+    if (!panel) { alert("找不到個案面板"); return; }
+    panel.style.display = "block";
     const masked = (p.id_card || "").length >= 6 ? (p.id_card.slice(0,6) + "****") : (p.id_card || "");
     const av = document.getElementById("caseAvatar");
     if (av) av.textContent = (p.user_name || "長").slice(0,1);
-    document.getElementById("caseName").innerHTML = `${p.user_name} <span class="text-primary fs-6">${masked}</span> ${stageBadge(latest.sarcopenia_stage)}`;
-    document.getElementById("caseMeta").innerHTML =
+    const nameEl = document.getElementById("caseName");
+    if (nameEl) nameEl.innerHTML = `${p.user_name} <span class="text-primary fs-6">${masked}</span> ${stageBadge(latest.sarcopenia_stage)}`;
+    const metaEl = document.getElementById("caseMeta");
+    if (metaEl) metaEl.innerHTML =
       `${p.gender === "M" ? "男性" : "女性"} · ${p.age || "-"} 歲 · 身高 ${p.height || "-"} cm · 體重 ${p.weight || "-"} kg · BMI: ${p.bmi || "-"} · <span class="text-primary">最新檢測：${latest.measure_time || "-"}</span>`;
     const cnt = document.getElementById("caseCountBadge");
     if (cnt) cnt.textContent = `累計量測紀錄：${data.total_records || 0} 次`;
     const tag = document.getElementById("caseChartTag");
     if (tag) tag.textContent = `個案：${p.user_name}（${masked}）`;
-    document.getElementById("btnPrintReport").onclick = () => {
-      openCaseReport(true);
-    };
-
+const btnPrint = document.getElementById("btnPrintReport");
+if (btnPrint) btnPrint.onclick = () => { openCaseReport(true); };
     const isMale = p.gender === "M";
     const sex = isMale ? "男" : "女";
     const metrics = [
@@ -648,23 +851,112 @@ async function openCase(idCard) {
       { icon:"●", label: "體脂率", val: latest.body_fat, unit: "%", hint: isMale ? "男 10~20%" : "女 23~36.9%" },
       { icon:"▢", label: "體位 BMI", val: latest.bmi, unit: "", hint: "衛福部: 18.5 ~ 24.0", note: latest.bmi && latest.bmi >= 18.5 && latest.bmi < 24 ? "標準體位" : "" },
     ];
-    const box = document.getElementById("caseMetrics");
-    box.innerHTML = metrics.map((m) => {
-      let note = m.note || "";
-      if (m.std != null && m.val != null && !note) {
-        const pass = m.higherBetter ? Number(m.val) >= m.std : Number(m.val) < m.std;
-        note = pass ? "達標" : "未達標";
-      }
-      const noteHtml = note ? `<div class="small ${String(note).includes("未")||String(note).includes("偏高") ? "text-danger" : "text-success"}">${note}</div>` : "";
-      return `<div class="col-6 col-md-3"><div class="photo-metric">
-        <div class="d-flex justify-content-between small text-muted"><span>${m.icon} ${m.label}</span><span>${m.hint || ""}</span></div>
-        <div class="val">${m.val != null ? m.val : "-"} <small class="fs-6 text-muted fw-normal">${m.unit || ""}</small></div>
-        ${noteHtml}
-      </div></div>`;
-    }).join("");
-
+ const box = document.getElementById("caseMetrics");
+if (box) {
+  box.innerHTML = metrics.map((m) => {
+    let note = m.note || "";
+    if (m.std != null && m.val != null && !note) {
+      const pass = m.higherBetter ? Number(m.val) >= m.std : Number(m.val) < m.std;
+      note = pass ? "達標" : "未達標";
+    }
+    const noteHtml = note ? `<div class="small ${String(note).includes("未")||String(note).includes("偏高") ? "text-danger" : "text-success"}">${note}</div>` : "";
+    return `<div class="col-6 col-md-3"><div class="photo-metric">
+      <div class="d-flex justify-content-between small text-muted"><span>${m.icon} ${m.label}</span><span>${m.hint || ""}</span></div>
+      <div class="val">${m.val != null ? m.val : "-"} <small class="fs-6 text-muted fw-normal">${m.unit || ""}</small></div>
+      ${noteHtml}
+    </div></div>`;
+  }).join("");
+}
     
-    const hist = [...data.history].reverse();
+    
+    // 前後測比較（後測區）
+    let progBox = document.getElementById("caseProgressBox");
+    if (!progBox) {
+      progBox = document.createElement("div");
+      progBox.id = "caseProgressBox";
+      progBox.className = "mt-3 mb-3";
+      const metricsEl = document.getElementById("caseMetrics");
+      if (metricsEl && metricsEl.parentNode) {
+        metricsEl.parentNode.insertBefore(progBox, metricsEl.nextSibling);
+      }
+    }
+    const prog = data.progress;
+    if (prog && prog.available) {
+      const rows = (prog.metrics || []).map((m) => {
+        let badge = '<span class="badge bg-secondary">—</span>';
+        if (m.status === "進步") badge = '<span class="badge bg-success">進步</span>';
+        else if (m.status === "退步") badge = '<span class="badge bg-danger">退步</span>';
+        else if (m.status === "持平") badge = '<span class="badge bg-warning text-dark">持平</span>';
+        const d = m.delta == null ? "-" : (m.delta > 0 ? "+" + m.delta : String(m.delta));
+        return `<tr>
+          <td class="small">${m.label}</td>
+          <td class="small">${m.before != null ? m.before : "-"}</td>
+          <td class="small fw-semibold">${m.after != null ? m.after : "-"}</td>
+          <td class="small">${d}</td>
+          <td>${badge}</td>
+        </tr>`;
+      }).join("");
+      const st = prog.stage || {};
+      let stBadge = '<span class="badge bg-secondary">—</span>';
+      if (st.status === "進步") stBadge = '<span class="badge bg-success">進步</span>';
+      else if (st.status === "退步") stBadge = '<span class="badge bg-danger">退步</span>';
+      else if (st.status === "持平") stBadge = '<span class="badge bg-warning text-dark">持平</span>';
+      const ex = prog.exercise || {};
+      const typeLines = Object.keys(ex.by_type || {}).map((k) => `${k} ${ex.by_type[k]} 次`).join("、") || "無";
+      const exRows = (ex.items || []).slice(-8).reverse().map((it) =>
+        `<tr>
+          <td class="small">${it.date || "-"}</td>
+          <td class="small">${it.machine_name || it.type || "-"}</td>
+          <td class="small">${it.duration_sec != null ? Math.round(it.duration_sec / 60 * 10) / 10 + " 分" : "-"}</td>
+          <td class="small">${it.calories != null ? it.calories : "-"}</td>
+        </tr>`
+      ).join("");
+      progBox.innerHTML = `
+        <div class="card border-primary border-opacity-25 shadow-sm">
+          <div class="card-header bg-primary bg-opacity-10 py-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <span class="fw-bold"><i class="bi bi-clipboard2-data me-1"></i>前後測比較（後測區）</span>
+            <span class="small text-muted">${prog.pre?.measure_date || "-"} → ${prog.post?.measure_date || "-"}</span>
+          </div>
+          <div class="card-body">
+            <p class="small mb-3">${prog.summary_text || ""}</p>
+            <div class="table-responsive">
+              <table class="table table-sm align-middle mb-3">
+                <thead class="table-light">
+                  <tr><th>項目</th><th>前測</th><th>後測</th><th>變化</th><th>結果</th></tr>
+                </thead>
+                <tbody>
+                  ${rows}
+                  <tr>
+                    <td class="small">肌少症分期</td>
+                    <td class="small">${st.before || "-"}</td>
+                    <td class="small fw-semibold">${st.after || "-"}</td>
+                    <td class="small">—</td>
+                    <td>${stBadge}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="rounded p-3 mb-2" style="background:#f0f9ff">
+              <div class="fw-semibold small mb-1"><i class="bi bi-bicycle me-1"></i>期間運動（前測日至後測日）</div>
+              <div class="small">共 <b>${ex.sessions || 0}</b> 次 · 約 <b>${ex.total_duration_min || 0}</b> 分鐘 · 熱量 <b>${ex.total_calories || 0}</b> kcal</div>
+              <div class="small text-muted">類型：${typeLines}</div>
+            </div>
+            ${exRows ? `<div class="table-responsive"><table class="table table-sm mb-0">
+              <thead class="table-light"><tr><th>日期</th><th>器材／類型</th><th>時數</th><th>kcal</th></tr></thead>
+              <tbody>${exRows}</tbody></table></div>` : '<div class="small text-muted">此區間尚無運動輔具上傳紀錄。</div>'}
+          </div>
+        </div>`;
+      progBox.style.display = "block";
+    } else {
+      progBox.innerHTML = `
+        <div class="alert alert-light border small mb-0">
+          <i class="bi bi-info-circle me-1"></i>
+          <b>前後測比較</b>：${(prog && prog.reason) ? prog.reason : "至少需要 2 筆檢測（前測＋後測）才會顯示進步分析。"}
+        </div>`;
+      progBox.style.display = "block";
+    }
+
+    const hist = [...(data.history || [])].reverse();
     const dates = hist.map((h) => (h.measure_date || "").slice(5) || h.measure_time || "-");
     const gripStd = isMale ? 28 : 18;
     const smiStd = isMale ? 7.0 : 5.7;
@@ -728,7 +1020,8 @@ async function openCase(idCard) {
     renderMetricChart("caseChartWalk", "走路時間", hist.map((h) => h.walking_time), "秒", "#8ea4f5", 20, false);
     renderMetricChart("caseChartSmi", "骨骼肌量 SMI", hist.map((h) => h.smi), "kg/m²", "#e06b8a", smiStd, true);
 
-    const caseEl = document.getElementById("caseTrendChart");
+  const caseEl = document.getElementById("caseTrendChart");
+  if (caseEl && typeof echarts !== "undefined") {
     const chart = echarts.getInstanceByDom(caseEl) || echarts.init(caseEl);
     const g = latest.grip_strength != null ? Number(latest.grip_strength) : null;
     const c = latest.chair_stand_time != null ? Number(latest.chair_stand_time) : null;
@@ -759,7 +1052,7 @@ async function openCase(idCard) {
         trigger: "axis",
         formatter: (p) => {
           const i = items[p[0].dataIndex];
-          return `${i.name}<br/>實測：${i.raw}<br/>達標率：${i.pct}%`;
+          return i.name + "<br/>實測：" + i.raw + "<br/>達標率：" + i.pct + "%";
         },
       },
       grid: { left: 80, right: 56, top: 40, bottom: 24 },
@@ -800,6 +1093,7 @@ async function openCase(idCard) {
       }],
     }, true);
     window.addEventListener("resize", () => chart.resize());
+  }
 
     // 運動／復健建議
     const adv = data.exercise_advice;
@@ -807,10 +1101,14 @@ async function openCase(idCard) {
     const advBox = document.getElementById("exerciseAdviceBox");
     if (adv && advBox) {
       advBox.style.display = "block";
-      document.getElementById("exerciseTitle").textContent = adv.title || "運動建議";
-      document.getElementById("exerciseSummary").textContent = adv.summary || "";
-      document.getElementById("exerciseItems").innerHTML = (adv.items || []).map((t) => `<li>${t}</li>`).join("");
-      document.getElementById("exerciseRetest").textContent = currentSuggestedRetest || "-";
+      const et = document.getElementById("exerciseTitle");
+      const es = document.getElementById("exerciseSummary");
+      const ei = document.getElementById("exerciseItems");
+      const er = document.getElementById("exerciseRetest");
+      if (et) et.textContent = adv.title || "運動建議";
+      if (es) es.textContent = adv.summary || "";
+      if (ei) ei.innerHTML = (adv.items || []).map((t) => `<li>${t}</li>`).join("");
+      if (er) er.textContent = currentSuggestedRetest || "-";
       // 若關懷下次日期空白，自動帶入建議日
       const nextInp = document.getElementById("careNextDate");
       if (nextInp && !nextInp.value && currentSuggestedRetest) {
@@ -821,15 +1119,18 @@ async function openCase(idCard) {
     }
 
     const notes = data.care_notes || [];
-    document.getElementById("careNotesList").innerHTML = notes.length
-      ? notes.map((n) => `
-        <div class="border-bottom py-1">
-          <span class="text-muted">${n.created_at ? n.created_at.replace("T", " ").slice(0, 16) : ""} · ${n.created_by || ""}</span>
-          ${n.next_follow_date ? `<span class="badge bg-info text-dark ms-1">下次 ${n.next_follow_date}</span>` : ""}
-          <div>${n.content}</div>
-        </div>
-      `).join("")
-      : '<div class="text-muted">尚無關懷紀錄</div>';
+    const notesList = document.getElementById("careNotesList");
+    if (notesList) {
+      notesList.innerHTML = notes.length
+        ? notes.map((n) => `
+          <div class="border-bottom py-1">
+            <span class="text-muted">${n.created_at ? n.created_at.replace("T", " ").slice(0, 16) : ""} · ${n.created_by || ""}</span>
+            ${n.next_follow_date ? `<span class="badge bg-info text-dark ms-1">下次 ${n.next_follow_date}</span>` : ""}
+            <div>${n.content}</div>
+          </div>
+        `).join("")
+        : '<div class="text-muted">尚無關懷紀錄</div>';
+    }
 
     // 個案客製運動輔具建議
     const eqPlan = data.equipment_plan || {};
@@ -845,7 +1146,12 @@ async function openCase(idCard) {
     const eqMsg = document.getElementById("caseEqMsg");
     if (eqMsg) eqMsg.textContent = "";
   } catch (e) {
-    alert(e.message);
+    console.error("openCase error:", e);
+    // 避免圖表等非關鍵錯誤一直彈窗；真的需要才提示
+    const msg = (e && e.message) ? String(e.message) : String(e);
+    if (msg && !/chart is not defined/i.test(msg)) {
+      alert(msg);
+    }
   }
 }
 
@@ -1173,7 +1479,7 @@ async function loadAlerts() {
   const aStart = document.getElementById("alertStart")?.value || "";
   const aEnd = document.getElementById("alertEnd")?.value || "";
   const aStage = document.getElementById("alertStage")?.value || "";
-  let url = "/api/alerts?page_size=100";
+  let url = "/api/alerts?page_size=30";
   if (onlyUnhandled) url += "&only_unhandled=true";
   if (aq) url += `&q=${encodeURIComponent(aq)}`;
   if (aStart) url += `&start_date=${encodeURIComponent(aStart)}`;
