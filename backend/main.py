@@ -172,14 +172,24 @@ def build_intervention_for_case(db: Session, id_card: str, vitals: dict, stage: 
     return plan
 
 
-def _alert_item_dict(db: Session, a: Alert) -> dict:
-    vitals = _vitals_for_alert(db, a)
-    plan = build_intervention_for_case(
-        db,
-        a.id_card,
-        vitals,
-        stage=a.sarcopenia_stage or vitals.get("sarcopenia_stage"),
-    )
+def _alert_item_dict(db: Session, a: Alert, include_plan: bool = False) -> dict:
+    """組裝通報項目。列表預設不帶介入方案，避免大量通報時逾時 502。"""
+    vitals = {}
+    plan = None
+    try:
+        vitals = _vitals_for_alert(db, a) or {}
+    except Exception:
+        vitals = {}
+    if include_plan:
+        try:
+            plan = build_intervention_for_case(
+                db,
+                a.id_card,
+                vitals,
+                stage=a.sarcopenia_stage or vitals.get("sarcopenia_stage"),
+            )
+        except Exception:
+            plan = None
     return {
         "id": a.id,
         "measurement_id": a.measurement_id,
@@ -206,12 +216,8 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
     db = next(get_db())
     try:
-        keep = {"bonnie", "chrisavicii", "littlethanks", "Netown", "netown", "nurse1", "care1"}
-        for old in db.query(User).all():
-            if old.username not in keep:
-                db.delete(old)
-        db.commit()
-
+        # 不再刪除白名單外帳號，避免 Render Free 重啟後手動建立的帳號被清掉
+        # 預設帳號（含個管師）：不存在就建立；已存在則同步密碼／顯示名稱／角色
         defaults = [
             ("bonnie", "Aa960723", "Bonnie (系統管理員)", "superadmin", "Bonnie960723@gmail.com"),
             ("chrisavicii", "Aa0965652118", "Chris (超級管理員)", "superadmin", "chrisw516jn@gmail.com"),
@@ -219,6 +225,13 @@ def on_startup():
             ("Netown", "Aa0225991228", "Netown (管理員)", "admin", None),
             ("nurse1", "Nurse1234", "護理師小美", "nurse", None),
             ("care1", "Care1234", "照顧服務員小華", "caregiver", None),
+            # 個管師（staff）— Render Free 重啟後會自動補回
+            ("TF005", "0650810", "個管師 TF005", "staff", None),
+            ("TF022", "0541224", "個管師 TF022", "staff", None),
+            ("TF030", "0730304", "個管師 TF030", "staff", None),
+            ("TF041", "0880217", "個管師 TF041", "staff", None),
+            ("TF045", "0651105", "個管師 TF045", "staff", None),
+            ("littlesheep", "0820404", "個管師 littlesheep", "staff", None),
         ]
         for username, pwd, display, role, email in defaults:
             existing = get_user_by_username(db, username)
@@ -1045,6 +1058,47 @@ def delete_measurement(
     return {"ok": True}
 
 
+@app.delete("/api/cases/{id_card}", tags=["Cases"])
+def delete_case(
+    id_card: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("admin", "superadmin", "company_admin")),
+):
+    """刪除此個案的全部資料（檢測紀錄、異常通報、運動紀錄、客製輔具等）。"""
+    id_card = (id_card or "").strip()
+    if not id_card:
+        raise HTTPException(400, "缺少身分證")
+
+    # 刪除檢測紀錄
+    meas_count = db.query(Measurement).filter(Measurement.id_card == id_card).delete(synchronize_session=False)
+
+    # 刪除異常通報
+    alert_count = 0
+    if "Alert" in globals() and Alert is not None:
+        alert_count = db.query(Alert).filter(Alert.id_card == id_card).delete(synchronize_session=False)
+
+    # 刪除運動紀錄
+    ex_count = 0
+    if "ExerciseLog" in globals() and ExerciseLog is not None:
+        ex_count = db.query(ExerciseLog).filter(ExerciseLog.id_card == id_card).delete(synchronize_session=False)
+
+    # 刪除客製輔具
+    eq_count = 0
+    if "CaseEquipmentPlan" in globals() and CaseEquipmentPlan is not None:
+        eq_count = db.query(CaseEquipmentPlan).filter(CaseEquipmentPlan.id_card == id_card).delete(synchronize_session=False)
+
+    db.commit()
+    add_audit(db, current_user.username, "delete_case", f"id_card={id_card} meas={meas_count} alerts={alert_count} exercises={ex_count}")
+    return {
+        "ok": True,
+        "id_card": id_card,
+        "deleted_measurements": meas_count,
+        "deleted_alerts": alert_count,
+        "deleted_exercises": ex_count,
+        "deleted_equipment": eq_count,
+    }
+
+
 # ========== 運動輔具紀錄 ==========
 @app.get("/api/exercises", tags=["Exercise"])
 def list_exercises(
@@ -1716,6 +1770,214 @@ def list_cases(
     return {"total": total, "page": page, "page_size": page_size, "items": result}
 
 
+
+def _num_delta(before, after, higher_better: bool):
+    """回傳 (delta, improved: bool|None, label)."""
+    if before is None or after is None:
+        return None, None, "-"
+    try:
+        b, a = float(before), float(after)
+    except Exception:
+        return None, None, "-"
+    d = round(a - b, 2)
+    if higher_better:
+        improved = a > b
+        same = a == b
+    else:
+        improved = a < b
+        same = a == b
+    if same:
+        return d, None, "持平"
+    return d, improved, ("進步" if improved else "退步")
+
+
+def build_case_progress(db: Session, id_card: str, records: list) -> dict:
+    """
+    前測=最早一筆有體適能數據的檢測；後測=最新一筆。
+    中間區間彙總運動紀錄（ExerciseLog）。
+    """
+    if not records:
+        return {"available": False, "reason": "無檢測資料"}
+
+    # records 已由新到舊；前測取最舊，後測取最新
+    ordered = list(reversed(records))  # 舊 → 新
+    pre = ordered[0]
+    post = ordered[-1]
+    if pre.id == post.id:
+        return {
+            "available": False,
+            "reason": "目前只有 1 筆檢測，完成後測後即可比較",
+            "pre": None,
+            "post": None,
+        }
+
+    def pack(r):
+        return {
+            "id": r.id,
+            "measure_date": r.measure_date,
+            "measure_time": r.measure_time,
+            "grip_strength": r.grip_strength,
+            "chair_stand_time": r.chair_stand_time,
+            "walking_time": r.walking_time,
+            "smi": r.smi,
+            "body_fat": r.body_fat,
+            "bmi": r.bmi,
+            "sarcopenia_stage": r.sarcopenia_stage,
+            "weight": r.weight,
+        }
+
+    metrics = []
+    for label, key, higher in [
+        ("握力 kg", "grip_strength", True),
+        ("五次坐站 秒", "chair_stand_time", False),
+        ("走路時間 秒", "walking_time", False),
+        ("SMI", "smi", True),
+        ("體脂率 %", "body_fat", False),
+        ("BMI", "bmi", False),
+    ]:
+        b = getattr(pre, key, None)
+        a = getattr(post, key, None)
+        delta, improved, status = _num_delta(b, a, higher)
+        metrics.append({
+            "label": label,
+            "before": b,
+            "after": a,
+            "delta": delta,
+            "improved": improved,
+            "status": status,
+            "higher_better": higher,
+        })
+
+    # 分期文字比較（不計數值方向）
+    stage_before = pre.sarcopenia_stage or "-"
+    stage_after = post.sarcopenia_stage or "-"
+    stage_rank = {"正常": 0, "肌少症前期": 1, "肌少症": 2, "嚴重肌少症": 3}
+    rb, ra = stage_rank.get(stage_before), stage_rank.get(stage_after)
+    if rb is not None and ra is not None:
+        if ra < rb:
+            stage_status = "進步"
+            stage_improved = True
+        elif ra > rb:
+            stage_status = "退步"
+            stage_improved = False
+        else:
+            stage_status = "持平"
+            stage_improved = None
+    else:
+        stage_status = "-"
+        stage_improved = None
+
+    # 運動區間：前測日 ~ 後測日
+    start_d = (pre.measure_date or "")[:10]
+    end_d = (post.measure_date or "")[:10]
+    exercise_summary = {
+        "sessions": 0,
+        "total_duration_min": 0,
+        "total_calories": 0,
+        "by_type": {},
+        "items": [],
+    }
+    try:
+        if ExerciseLog is not None:
+            q = db.query(ExerciseLog).filter(ExerciseLog.id_card == id_card)
+            if start_d:
+                q = q.filter(ExerciseLog.measure_date >= start_d)
+            if end_d:
+                q = q.filter(ExerciseLog.measure_date <= end_d)
+            logs = q.order_by(ExerciseLog.measure_time.asc()).all()
+            exercise_summary["sessions"] = len(logs)
+            dur = 0.0
+            cal = 0.0
+            by_type = {}
+            items = []
+            for lg in logs[:100]:
+                if lg.duration_sec:
+                    dur += float(lg.duration_sec)
+                if lg.calories:
+                    cal += float(lg.calories)
+                t = lg.exercise_type or "其他"
+                by_type[t] = by_type.get(t, 0) + 1
+                items.append({
+                    "date": lg.measure_date,
+                    "type": t,
+                    "machine_name": lg.machine_name,
+                    "duration_sec": lg.duration_sec,
+                    "calories": lg.calories,
+                    "summary": lg.summary,
+                })
+            exercise_summary["total_duration_min"] = round(dur / 60.0, 1)
+            exercise_summary["total_calories"] = round(cal, 1)
+            exercise_summary["by_type"] = by_type
+            exercise_summary["items"] = items
+    except Exception:
+        pass
+
+    improved_n = sum(1 for m in metrics if m["improved"] is True)
+    declined_n = sum(1 for m in metrics if m["improved"] is False)
+
+    return {
+        "available": True,
+        "pre": pack(pre),
+        "post": pack(post),
+        "metrics": metrics,
+        "stage": {
+            "before": stage_before,
+            "after": stage_after,
+            "status": stage_status,
+            "improved": stage_improved,
+        },
+        "exercise": exercise_summary,
+        "summary_text": (
+            f"前測 {start_d or '-'} → 後測 {end_d or '-'}："
+            f"進步 {improved_n} 項、退步 {declined_n} 項、分期 {stage_status}；"
+            f"期間運動 {exercise_summary['sessions']} 次、約 {exercise_summary['total_duration_min']} 分鐘。"
+        ),
+    }
+
+
+
+@app.get("/api/progress", tags=["Progress"])
+def list_progress(
+    q: Optional[str] = None,
+    only_comparable: bool = True,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """後測區：列出可前後測比較的個案摘要。"""
+    # 每人最新兩筆（用子查詢較重，改以分組取 id_card）
+    query = db.query(Measurement.id_card, Measurement.user_name, func.count(Measurement.id).label("cnt"))
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(or_(Measurement.id_card.ilike(like), Measurement.user_name.ilike(like)))
+    query = query.group_by(Measurement.id_card, Measurement.user_name)
+    if only_comparable:
+        query = query.having(func.count(Measurement.id) >= 2)
+    query = query.order_by(func.max(Measurement.measure_time).desc())
+    total = query.count()
+    rows = query.offset((page - 1) * page_size).limit(page_size).all()
+    items = []
+    for id_card, user_name, cnt in rows:
+        recs = (
+            db.query(Measurement)
+            .filter(Measurement.id_card == id_card)
+            .order_by(Measurement.measure_time.desc())
+            .all()
+        )
+        prog = build_case_progress(db, id_card, recs)
+        latest = recs[0] if recs else None
+        items.append({
+            "id_card": id_card,
+            "user_name": user_name or (latest.user_name if latest else ""),
+            "gender": latest.gender if latest else None,
+            "age": latest.age if latest else None,
+            "record_count": cnt,
+            "progress": prog,
+        })
+    return {"total": total, "page": page, "items": items}
+
+
 @app.get("/api/cases/{id_card}", tags=["Cases"])
 def get_case(
     id_card: str,
@@ -1789,6 +2051,7 @@ def get_case(
             chair_stand_time=latest.chair_stand_time,
             walking_time=latest.walking_time,
         ),
+        "progress": build_case_progress(db, id_card, records),
     }
 
 
@@ -2178,6 +2441,7 @@ def create_care_note(
 
 # ========== Alerts ==========
 @app.get("/api/alerts", tags=["Alerts"])
+@app.get("/api/alerts", tags=["Alerts"])
 def list_alerts(
     only_unread: bool = False,
     only_unhandled: bool = False,
@@ -2185,6 +2449,7 @@ def list_alerts(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     stage: Optional[str] = None,
+    include_plan: bool = False,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
@@ -2202,23 +2467,82 @@ def list_alerts(
         like = f"%{q.strip()}%"
         query = query.filter(or_(Alert.id_card.ilike(like), Alert.user_name.ilike(like)))
     if start_date:
-        # created_at is datetime; compare date prefix
         query = query.filter(Alert.created_at >= start_date)
     if end_date:
         query = query.filter(Alert.created_at <= end_date + " 23:59:59")
     if stage:
         query = query.filter(Alert.sarcopenia_stage == stage)
+
     total = query.count()
     items = query.order_by(Alert.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+
+    # ===== 批次載入 Measurement，避免 N+1 =====
+    meas_ids = [a.measurement_id for a in items if a.measurement_id]
+    id_cards = list({a.id_card for a in items if a.id_card})
+
+    meas_by_id = {}
+    if meas_ids:
+        for m in db.query(Measurement).filter(Measurement.id.in_(meas_ids)).all():
+            meas_by_id[m.id] = m
+
+    # 沒有 measurement_id 的，批次取每個 id_card 最新一筆
+    latest_by_card = {}
+    if id_cards:
+        # 簡單高效：用子查詢或直接多次但限縮（資料量不大時可接受）
+        for card in id_cards:
+            if any(m.id_card == card for m in meas_by_id.values()):
+                continue
+            latest = (
+                db.query(Measurement)
+                .filter(Measurement.id_card == card)
+                .order_by(Measurement.measure_time.desc())
+                .first()
+            )
+            if latest:
+                latest_by_card[card] = latest
+
+    def get_vitals(a: Alert) -> dict:
+        rec = None
+        if a.measurement_id and a.measurement_id in meas_by_id:
+            rec = meas_by_id[a.measurement_id]
+        elif a.id_card in latest_by_card:
+            rec = latest_by_card[a.id_card]
+        if not rec:
+            return {}
+        return {
+            "gender": rec.gender,
+            "age": rec.age,
+            "height": rec.height,
+            "weight": rec.weight,
+            "bmi": rec.bmi,
+            "body_fat": rec.body_fat,
+            "smi": rec.smi,
+            "systolic": rec.systolic,
+            "diastolic": rec.diastolic,
+            "pulse": rec.pulse,
+            "grip_strength": rec.grip_strength,
+            "chair_stand_time": rec.chair_stand_time,
+            "walking_time": rec.walking_time,
+            "bp_status": bp_status(rec.systolic, rec.diastolic),
+            "measure_time": rec.measure_time,
+        }
+
+    # 計數獨立查詢
+    unread = db.query(Alert).filter(Alert.is_read == False).count()
+    unhandled = db.query(Alert).filter(Alert.is_handled == False).count()
+
+    result_items = []
+    for a in items:
+        d = _alert_item_dict(db, a, include_plan=False)  # 列表強制不帶 plan
+        d["vitals"] = get_vitals(a)
+        result_items.append(d)
+
     return {
         "total": total,
-        "unread": db.query(Alert).filter(Alert.is_read == False).count(),
-        "unhandled": db.query(Alert).filter(Alert.is_handled == False).count(),
+        "unread": unread,
+        "unhandled": unhandled,
         "page": page,
-        "items": [
-            _alert_item_dict(db, a)
-            for a in items
-        ],
+        "items": result_items,
     }
 
 
